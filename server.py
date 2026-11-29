@@ -1563,14 +1563,16 @@ group by emp_id1
               f" and stk_id not in ({_BI_H_STK_EXCL})")
     i_mask = f"cat3_id in ('3003','3004','3018','3019','3012','3006') and stk_id not in ({_BI_I_STK_EXCL})"
     # decode(trans_type,'G','I','J','K' -> 0, 否則金額)：含尾款 H、排除訂金/退訂/I/K
-    def gross(mask):
+    def gross(mask, unit_cost="unit_cost"):
         rev = (f"round(sum(case when {mask} then "
                f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*unit_price)/1.05 else 0 end), 0)")
         cost = (f"round(sum(case when {mask} then "
-                f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*unit_cost) else 0 end), 0)")
+                f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*{unit_cost}) else 0 end), 0)")
         return f"({rev} - {cost})"
+    # ACPP(C3=3032) 在 ERP 的 unit_cost 全是 0，H 欄改用 std_unit_cost（同 BI「11-門市獎金ACPP 毛利額 未稅 -員工」）
+    h_cost = "(case when cat3_id = '3032' then std_unit_cost else unit_cost end)"
     sql_hi = f"""
-select emp_id, {gross(h_mask)} as h, {gross(i_mask)} as i
+select emp_id, {gross(h_mask, h_cost)} as h, {gross(i_mask)} as i
 from bipos_view
 where org_id = {quote_sql(ORG_ID)} and loc_id = {shop}
   and doc_date >= to_date({d_lo}, 'yyyy-mm-dd') and doc_date < to_date({d_hi}, 'yyyy-mm-dd')
