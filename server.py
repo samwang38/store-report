@@ -1476,6 +1476,7 @@ def epb_store_gross_bi(shop_id, ranges):
     masks = {
         "apl_gross": f"{apl} and (cat3_id <> '3032' or cat3_id is null)",
         "acpp_gross": f"{apl} and cat3_id = '3032'",
+        "acpp_gross_unit": f"{apl} and cat3_id = '3032'",   # 總毛利額用（日報口徑 unit_cost）
         "tpp_gross": f"cat3_id in ('3003','3004','3018','3019','3006') and stk_id not in ({_BI_DAILY_TPP_STK_EXCL})",
     }
 

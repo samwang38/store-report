@@ -73,12 +73,12 @@ EPB 原始欄位 → 標準中文欄位 DataFrame（與 800AB 匯出格式一致
 | 訂單出貨金額(b) order_ship | 尾款列的 `LINE_TOTAL_AFTDISC`（標準欄「折後金額」；尾款 NET=0，出貨金額在這欄） |
 | 零售訂金營業額(c) deposit_rev | 非 SA、交易類型∈{訂金,退訂} 的 NET |
 | 總營業額 total_rev | a + c + SAcare 營業額(e)（專案 d＝0；尾款 NET 不計）；當日零售營業收入＝a+b |
-| 分類營收 rev_3001/3002/3003 | 非 SA、該 C3 的 NET 合計（含所有交易類型） |
+| 分類營收 rev_3001/3002/3003 | 非 SA、該 C3 的 NET 合計（含所有交易類型）；第 6/16 頁「Apple 主機營業額」用 rev_host＝3001＋AirPods（3002 且 C6∈C6_AIRPODS），「Apple 配件營業額」用 rev_acc＝3002−AirPods（日報口徑） |
 | ACPP 營業額 acpp_rev | 非 SA、C3=3032 的 NET；3PP/ACPP/SA 搭售率分母都是總營業額 |
 | 保固（AC+SA） | 營業額 warranty_rev＝ACPP 營業額＋SA Care 營業額；毛利 warranty_gross＝ACPP 毛利＋SA 毛利（ACPP 在 ERP 的 unit_cost 為 0，第 6/16 頁 BI 毛利改用 std_unit_cost×1.05 當成本）；各機種套數＝ACPP 套數＋SA 套數；保固搭售率分母＝總營業額 |
 | 舊換新台數 tradein | C3=3020 且名稱開頭「舊換新」的銷退列台數（回收舊機以銷退入帳，同單另有「(正數)舊換新…折抵金額」銷售列） |
 | Apple/3PP/ACPP 毛利（Sheet 6/16） | **直接重現 ERP BI「02-日報 Apple 毛利額 含稅」「03-日報 3PP 毛利額 含稅」**（`server.epb_store_gross_bi`，BIPOS_VIEW）：round(Σqty×unit_price) − round(Σqty×unit_cost×1.05)，含尾款、排除訂金/退訂(G/I/J/K)、cat6∉(6888,6889)、cat1∉(1002,1004,1008)、brand≠297、class_id≠05；Apple＝cat3∉(3047,3003,3004,3018,3019,3006) 且扣掉 3032、ACPP＝其中 3032 部分、3PP＝cat3∈(3003,3004,3018,3019,3006)，排除碼見 `_BI_DAILY_*_STK_EXCL`。BI 失敗時退回引擎近似值（C3∈{3001,3002,3033} / 3003 / 3032，排尾款：Σ NET − round(單位成本×1.05)×數量） |
-| 總毛利 | Apple + 3PP + 保固（ACPP + SA；SA 毛利=SA 營收÷2） |
+| 總毛利 | Apple + 3PP + 保固（ACPP + SA；SA 毛利=SA 營收÷2）；第 6/16 頁照日報口徑，總毛利內的 ACPP 用 unit_cost（＝0，即 ACPP 營收全額），與保固毛利額（std_unit_cost）不同 |
 | 台數（Mac） | C6 判定（C6_MACBOOK / mini=6002 / iMac=6001），銷售+尾款 − 銷退 |
 | 台數（iPhone/iPad/Watch） | C4 判定 +（C3=3001 或認證機品牌），銷售+尾款 − 銷退 |
 | AirPods 台數 | C3=3002（或認證機）且 C6∈C6_AIRPODS，銷售+尾款 − 銷退 |
@@ -88,7 +88,7 @@ EPB 原始欄位 → 標準中文欄位 DataFrame（與 800AB 匯出格式一致
 | 來客數 | ShopperTrak（外部 API，非 EPB） |
 | 人均產值 | 零售營業額(a) ÷ 編制人數（前端輸入，存 local_config.json；日報口徑） |
 
-附加率慣例：Sheet 6/16「保固加總 X 搭售率」＝(ACPP 套數＋SA 套數) ÷ 該機種台數；Sheet 13/14 同理。
+附加率慣例：Sheet 6/16「保固加總 X 搭售率」＝(ACPP 套數＋SA 套數) ÷ 該機種台數；Sheet 13/14 搭售率只算 ACPP：ACPP 套數 ÷ 該機種台數（不含 SA Care，2026-11-29 起）。
 
 新機種上市時：AirPods 要把新 C6 加進 `C6_AIRPODS`；Mac 加進 `C6_CPU`；第 1 頁要在模板插列並更新 `PRODUCT_ROWS`/`SUBTOTAL_ROWS`（iPhone/iPad/Watch 其他頁用 C4，不必改）。2026-09：iPhone 18 Pro=6345、18 Pro Max=6346、AirPods 5=6348、Watch S12=6349、Ultra 4=6350。2026-10：iPhone Duo=6347（無對照機種，分析檔「新機上市追蹤」改追 AppleCare+ 搭售率，`LAUNCH_ACPP`，ACPP 以品名含「iphone duo」對機種、不含 SAcare）。2026-11：iPad mini A20 Pro=6351/6352（第 1 頁併入「iPad mini」列）、MacBook Pro 14 M6=6353、14/16 PRO OLED XDR=6354/6355（品名「MBP PXD 14/16」，第 1 頁併入 14/16 吋列；新機上市追蹤分別對照 MBP 14 M5=6342、16 M5=6343）。第 1 頁 iPad 各列：類別 6 不在該六列的舊款／認證機 iPad（舊款類別 6 常不分尺寸），依品名尺寸（mini／Pro／Air＋13 或 12.9 吋）併入同尺寸列（`IPAD_SIZE_ROWS`），iPad 合計＝第 6 頁 iPad 台數。
 

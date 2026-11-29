@@ -377,6 +377,10 @@ def calc_metrics(d: pd.DataFrame, sacare_prices: dict) -> dict:
     rev_3001 = non_sa.loc[non_sa['類別3代碼'] == 3001.0, 'NET'].sum()
     rev_3002 = non_sa.loc[non_sa['類別3代碼'] == 3002.0, 'NET'].sum()
     rev_3003 = non_sa.loc[non_sa['類別3代碼'] == 3003.0, 'NET'].sum()
+    # 第 6/16 頁日報口徑：AirPods（C3=3002、C6∈C6_AIRPODS）算主機營業額，不算 Apple 配件
+    rev_airpods = non_sa.loc[(non_sa['類別3代碼'] == 3002.0)
+                             & non_sa.get('類別6代碼', pd.Series(dtype=float, index=non_sa.index)).isin(C6_AIRPODS),
+                             'NET'].sum()
 
     # SAcare：只計 SALE_TYPES（銷售/尾款），排除訂金避免雙重計算
     sa_rows = d[d['存貨代碼'].astype(str).str.strip().isin(sa_codes)].copy()
@@ -479,6 +483,7 @@ def calc_metrics(d: pd.DataFrame, sacare_prices: dict) -> dict:
 
     m = dict(
         rev_3001=int(rev_3001), rev_3002=int(rev_3002), rev_3003=int(rev_3003),
+        rev_host=int(rev_3001 + rev_airpods), rev_acc=int(rev_3002 - rev_airpods),
         sa_rev=int(sa_rev), sa_gross=int(sa_gross),
         total_rev=int(total_rev),
         retail_rev=int(retail_rev), deposit_rev=int(deposit_rev), order_ship=int(order_ship),
@@ -657,8 +662,8 @@ STORE_KPI_ROWS = {
     5:  ('當日零售營業收入(a + b)',  'retail_income'),
     6:  ('零售訂金營業額(c)',        'deposit_rev'),
     7:  ('零售專案營業額(d)',        None),
-    8:  ('Apple 主機營業額',         'rev_3001'),
-    9:  ('Apple 配件營業額',         'rev_3002'),
+    8:  ('Apple 主機營業額',         'rev_host'),   # 含 AirPods（日報口徑）
+    9:  ('Apple 配件營業額',         'rev_acc'),    # 不含 AirPods
     10: ('3PP配件營業額',            'rev_3003'),
     11: ('3PP搭售率',                ('rev_3003', 'total_rev')),
     12: ('保固營業額（AC+SA）',      'warranty_rev'),
@@ -707,7 +712,9 @@ def _apply_gross_bi(m: dict, bi: 'dict | None') -> dict:
     """用 ERP BI（02/03-日報 毛利額 含稅）覆寫 Apple/3PP/ACPP 毛利並重算總毛利；bi 為 None 時沿用引擎值。"""
     if bi:
         m.update({k: bi[k] for k in ('apl_gross', 'tpp_gross', 'acpp_gross') if k in bi})
-        m['total_gross'] = m['apl_gross'] + m['tpp_gross'] + m['acpp_gross'] + m['sa_gross']
+        # 總毛利額照日報口徑：ACPP 用 unit_cost（＝0）算，與保固毛利額（std_unit_cost）不同
+        m['total_gross'] = (m['apl_gross'] + m['tpp_gross']
+                            + bi.get('acpp_gross_unit', m['acpp_gross']) + m['sa_gross'])
         m['warranty_gross'] = m['acpp_gross'] + m['sa_gross']
     return m
 
@@ -1149,12 +1156,13 @@ def fill_sheet78(ws7, ws8, df_cur, sacare_prices, dates: dict):
         watch_acpp, watch_sa = m['watch_acpp'], m['watch_sa']
         airpods_acpp, airpods_sa = m['airpods_acpp'], m['airpods_sa']
 
-        mac_rate    = safe_rate(mac_acpp + mac_sa, cpu)
-        ipad_rate   = safe_rate(ipad_acpp + ipad_sa, ipad)
-        iphone_rate = safe_rate(iphone_acpp + iphone_sa, iphone)
-        ios_rate    = safe_rate(iphone_acpp + iphone_sa + ipad_acpp + ipad_sa, iphone + ipad)
-        watch_rate  = safe_rate(watch_acpp + watch_sa, watch)
-        ap_rate     = safe_rate(airpods_acpp + airpods_sa, airpods)
+        # 搭售率只算 ACPP（不含 SA Care）÷ 台數
+        mac_rate    = safe_rate(mac_acpp, cpu)
+        ipad_rate   = safe_rate(ipad_acpp, ipad)
+        iphone_rate = safe_rate(iphone_acpp, iphone)
+        ios_rate    = safe_rate(iphone_acpp + ipad_acpp, iphone + ipad)
+        watch_rate  = safe_rate(watch_acpp, watch)
+        ap_rate     = safe_rate(airpods_acpp, airpods)
 
         vals = [
             cpu or None, mac_acpp or None, mac_sa or None, mac_rate,
@@ -1184,19 +1192,19 @@ def fill_sheet78(ws7, ws8, df_cur, sacare_prices, dates: dict):
         for col in count_cols:
             totals[col] = sum(ws.cell(row=r, column=col).value or 0 for r in emp_rows)
             ws.cell(row=total_row, column=col).value = totals[col] or None
-        # Rate columns recomputed from totals
-        # E(5): Mac rate = (C+D)/B
-        ws.cell(row=total_row, column=5).value  = safe_rate(totals[3]+totals[4], totals[2])
-        # I(9): iPad rate = (G+H)/F
-        ws.cell(row=total_row, column=9).value  = safe_rate(totals[7]+totals[8], totals[6])
-        # M(13): iPhone rate = (K+L)/J
-        ws.cell(row=total_row, column=13).value = safe_rate(totals[11]+totals[12], totals[10])
-        # N(14): iOS rate = (K+L+G+H)/(J+F)
-        ws.cell(row=total_row, column=14).value = safe_rate(totals[11]+totals[12]+totals[7]+totals[8], totals[10]+totals[6])
-        # R(18): Watch rate = (P+Q)/O
-        ws.cell(row=total_row, column=18).value = safe_rate(totals[16]+totals[17], totals[15])
-        # V(22): AirPods rate = (T+U)/S
-        ws.cell(row=total_row, column=22).value = safe_rate(totals[20]+totals[21], totals[19])
+        # Rate columns recomputed from totals（只算 ACPP，不含 SA Care）
+        # E(5): Mac rate = C/B
+        ws.cell(row=total_row, column=5).value  = safe_rate(totals[3], totals[2])
+        # I(9): iPad rate = G/F
+        ws.cell(row=total_row, column=9).value  = safe_rate(totals[7], totals[6])
+        # M(13): iPhone rate = K/J
+        ws.cell(row=total_row, column=13).value = safe_rate(totals[11], totals[10])
+        # N(14): iOS rate = (K+G)/(J+F)
+        ws.cell(row=total_row, column=14).value = safe_rate(totals[11]+totals[7], totals[10]+totals[6])
+        # R(18): Watch rate = P/O
+        ws.cell(row=total_row, column=18).value = safe_rate(totals[16], totals[15])
+        # V(22): AirPods rate = T/S
+        ws.cell(row=total_row, column=22).value = safe_rate(totals[20], totals[19])
 
     write_total_row(ws7)
     write_total_row(ws8)
