@@ -1483,14 +1483,18 @@ def epb_store_gross_bi(shop_id, ranges):
         return (f"doc_date >= to_date({quote_sql(s.isoformat())}, 'yyyy-mm-dd')"
                 f" and doc_date < to_date({quote_sql((e + timedelta(days=1)).isoformat())}, 'yyyy-mm-dd')")
 
+    # ACPP 在 ERP 的 unit_cost 全是 0（會讓毛利＝整筆營收），改用 std_unit_cost（同 BI「S_週報-6 AC+ 毛利額」）
+    cost_col = {"acpp_gross": "std_unit_cost"}
+
     cols, keys = [], []
     for i, (label, (s, e)) in enumerate(items):
         for key, mask in masks.items():
             cond = f"{in_range(s, e)} and {mask}"
+            cost = cost_col.get(key, "unit_cost")
             cols.append(f"round(sum(case when {cond} then "
                         f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*unit_price) else 0 end), 0)"
                         f" - round(sum(case when {cond} then "
-                        f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*unit_cost) else 0 end)*1.05, 0) as g{len(cols)}")
+                        f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*{cost}) else 0 end)*1.05, 0) as g{len(cols)}")
             keys.append((label, key))
     where_dates = " or ".join(f"({in_range(s, e)})" for _, (s, e) in items)
     sql = f"""
