@@ -76,9 +76,9 @@ EPB 原始欄位 → 標準中文欄位 DataFrame（與 800AB 匯出格式一致
 | 分類營收 rev_3001/3002/3003 | 非 SA、該 C3 的 NET 合計（含所有交易類型）；第 6/16 頁「Apple 主機營業額」用 rev_host＝3001＋AirPods（3002 且 C6∈C6_AIRPODS），「Apple 配件營業額」用 rev_acc＝3002−AirPods（日報口徑） |
 | ACPP 營業額 acpp_rev | 非 SA、C3=3032 的 NET；3PP/ACPP/SA 搭售率分母都是總營業額 |
 | 保固（AC+SA） | 營業額 warranty_rev＝ACPP 營業額＋SA Care 營業額；毛利 warranty_gross＝ACPP 毛利＋SA 毛利（ACPP 在 ERP 的 unit_cost 為 0，第 6/16 頁 BI 毛利改用 std_unit_cost×1.05 當成本）；各機種套數＝ACPP 套數＋SA 套數；保固搭售率分母＝總營業額 |
-| 舊換新台數 tradein | C3=3020 且名稱開頭「舊換新」的銷退列台數（回收舊機以銷退入帳，同單另有「(正數)舊換新…折抵金額」銷售列） |
+| 舊換新台數 tradein | C3=3020 且名稱開頭「舊換新」的銷退列淨台數＝−Σ數量（換購列 −1、退貨沖回列 +1 互相抵銷；回收舊機以銷退入帳，同單另有「(正數)舊換新…折抵金額」銷售列） |
 | Apple/3PP/ACPP 毛利（Sheet 6/16） | **直接重現 ERP BI「02-日報 Apple 毛利額 含稅」「03-日報 3PP 毛利額 含稅」**（`server.epb_store_gross_bi`，BIPOS_VIEW）：round(Σqty×unit_price) − round(Σqty×unit_cost×1.05)，含尾款、排除訂金/退訂(G/I/J/K)、cat6∉(6888,6889)、cat1∉(1002,1004,1008)、brand≠297、class_id≠05；Apple＝cat3∉(3047,3003,3004,3018,3019,3006) 且扣掉 3032、ACPP＝其中 3032 部分、3PP＝cat3∈(3003,3004,3018,3019,3006)，排除碼見 `_BI_DAILY_*_STK_EXCL`。BI 失敗時退回引擎近似值（C3∈{3001,3002,3033} / 3003 / 3032，排尾款：Σ NET − round(單位成本×1.05)×數量） |
-| 總毛利 | Apple + 3PP + 保固（ACPP + SA；SA 毛利=SA 營收÷2）；第 6/16 頁照日報口徑，總毛利內的 ACPP 用 unit_cost（＝0，即 ACPP 營收全額），與保固毛利額（std_unit_cost）不同 |
+| 總毛利 | Apple + 3PP + 保固（ACPP + SA；SA 毛利=SA 營收÷2）；第 6/16 頁（公司週報 2026-12 版）總毛利額＝Apple 主機毛利＋Apple 配件毛利（C3=3002 扣 AirPods）＋3PP 毛利＋保固毛利；上週/本週欄的 ACPP 毛利成本不乘 1.05（公司「當週」算法），本月/上月/去年/年累積仍乘 1.05 |
 | 台數（Mac） | C6 判定（C6_MACBOOK / mini=6002 / iMac=6001），銷售+尾款 − 銷退 |
 | 台數（iPhone/iPad/Watch） | C4 判定 +（C3=3001 或認證機品牌），銷售+尾款 − 銷退 |
 | AirPods 台數 | C3=3002（或認證機）且 C6∈C6_AIRPODS，銷售+尾款 − 銷退 |

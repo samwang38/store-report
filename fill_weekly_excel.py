@@ -419,6 +419,10 @@ def calc_metrics(d: pd.DataFrame, sacare_prices: dict) -> dict:
     apl_gross  = gross(apl_mask)
     tpp_gross  = gross(tpp_mask)
     acpp_gross = gross(acpp_mask)
+    # Apple 配件毛利（C3=3002 扣 AirPods），其餘 Apple 為主機毛利（公司週報 2026-12 版）
+    acc_mask = apl_mask & (d['類別3代碼'] == 3002.0) & \
+        ~d.get('類別6代碼', pd.Series(dtype=float, index=d.index)).isin(C6_AIRPODS)
+    apl_acc_gross = gross(acc_mask)
 
     # Unit counts
     # Mac: C6-based (need to distinguish MacBook / mini / iMac within same C4=4001/4002)
@@ -473,8 +477,9 @@ def calc_metrics(d: pd.DataFrame, sacare_prices: dict) -> dict:
     sa_airpods = sa_units(C6_SA['airpods'])
 
     # 舊換新台數：回收舊機以 C3=3020「舊換新-機型」銷退列入帳（同單另有正數折抵列），數銷退列台數
-    tradein = int(d.loc[(d['類別3代碼'] == 3020.0) & (d['交易類型'] == '銷退') &
-                        d['名稱'].astype(str).str.startswith('舊換新'), '數量'].abs().sum())
+    # 淨額：換購列數量為 −1，退貨沖回列為 +1（同公司週報 tradein）
+    tradein = int(-d.loc[(d['類別3代碼'] == 3020.0) & (d['交易類型'] == '銷退') &
+                         d['名稱'].astype(str).str.startswith('舊換新'), '數量'].sum())
 
     # 成交筆數 (excluding 正負沖銷)
     sale_codes = set(d.loc[d['交易類型'] == '銷售', '單據代碼'].dropna().astype(str))
@@ -490,7 +495,7 @@ def calc_metrics(d: pd.DataFrame, sacare_prices: dict) -> dict:
         retail_income=int(retail_rev + order_ship),
         acpp_rev=int(acpp_rev),
         apl_gross=int(apl_gross), tpp_gross=int(tpp_gross), acpp_gross=int(acpp_gross),
-        total_gross=int(apl_gross + tpp_gross + acpp_gross + sa_gross),
+        apl_host_gross=int(apl_gross - apl_acc_gross), apl_acc_gross=int(apl_acc_gross),
         cpu_non_mini=cpu_non_mini, cpu_mini=cpu_mini, cpu_total=cpu_total,
         iphone=iphone_units, ipad=ipad_units, watch=watch_units, airpods=airpods_units,
         acpp_mac=acpp_cnt('mac'), acpp_ipad=acpp_cnt('ipad'), acpp_iphone=acpp_cnt('iphone'),
@@ -506,6 +511,8 @@ def calc_metrics(d: pd.DataFrame, sacare_prices: dict) -> dict:
                           ('airpods', 'acpp_airpods', 'sa_airpods')):
         m[f'warranty_{dev}'] = m[ac] + m[sa_k]
     m['warranty_gross'] = m['acpp_gross'] + m['sa_gross']
+    # 總毛利額＝主機＋配件＋3PP＋保固毛利（公司週報 2026-12 版）
+    m['total_gross'] = m['apl_host_gross'] + m['apl_acc_gross'] + m['tpp_gross'] + m['warranty_gross']
     return m
 
 # ─── Sheet 1: 主機銷售台數 ─────────────────────────────────────────────────────
@@ -656,20 +663,20 @@ def fill_sheet_edu(ws, df_cur: pd.DataFrame, quarter_start: date, week_end: date
 # per_capita（人均產值）/ visitors（來客數）不在 calc_metrics，由填表時補進指標 dict
 # 保固（AC+SA）＝ ACPP + SA Care
 STORE_KPI_ROWS = {
-    2:  ('總營業額(a + c + e)',      'total_rev'),
+    2:  ('總營業額(a + c)',          'total_rev'),
     3:  ('零售營業額(a)',            'retail_rev'),
     4:  ('訂單出貨金額(b)',          'order_ship'),
     5:  ('當日零售營業收入(a + b)',  'retail_income'),
     6:  ('零售訂金營業額(c)',        'deposit_rev'),
-    7:  ('零售專案營業額(d)',        None),
-    8:  ('Apple 主機營業額',         'rev_host'),   # 含 AirPods（日報口徑）
-    9:  ('Apple 配件營業額',         'rev_acc'),    # 不含 AirPods
-    10: ('3PP配件營業額',            'rev_3003'),
-    11: ('3PP搭售率',                ('rev_3003', 'total_rev')),
-    12: ('保固營業額（AC+SA）',      'warranty_rev'),
-    13: ('保固搭售率（AC+SA）',      ('warranty_rev', 'total_rev')),
-    14: ('總毛利額',                 'total_gross'),
-    15: ('Apple 毛利額',             'apl_gross'),
+    7:  ('Apple 主機營業額',         'rev_host'),   # 含 AirPods（日報口徑）
+    8:  ('Apple 配件營業額',         'rev_acc'),    # 不含 AirPods
+    9:  ('3PP配件營業額',            'rev_3003'),
+    10: ('3PP搭售率',                ('rev_3003', 'total_rev')),
+    11: ('保固營業額（AC+SA）',      'warranty_rev'),
+    12: ('保固搭售率（AC+SA）',      ('warranty_rev', 'total_rev')),
+    13: ('總毛利額',                 'total_gross'),
+    14: ('Apple 主機毛利額',         'apl_host_gross'),
+    15: ('Apple 配件毛利額',         'apl_acc_gross'),
     16: ('3PP 毛利額',               'tpp_gross'),
     17: ('保固毛利額（AC+SA）',      'warranty_gross'),
     18: ('CPU 台數',                 'cpu_total'),
@@ -708,21 +715,22 @@ def _kpi_value(m: dict, spec):
     return safe_rate(sum(m[k] for k in num_keys), m[den_key])
 
 
-def _apply_gross_bi(m: dict, bi: 'dict | None') -> dict:
-    """用 ERP BI（02/03-日報 毛利額 含稅）覆寫 Apple/3PP/ACPP 毛利並重算總毛利；bi 為 None 時沿用引擎值。"""
+def _apply_gross_bi(m: dict, bi: 'dict | None', weekly: bool = False) -> dict:
+    """用 ERP BI 覆寫 Apple 主機/配件、3PP、ACPP 毛利並重算總毛利；bi 為 None 時沿用引擎值。
+    weekly＝True（上週/本週欄）時 ACPP 成本不乘 1.05（公司週報「當週」算法）。"""
     if bi:
-        m.update({k: bi[k] for k in ('apl_gross', 'tpp_gross', 'acpp_gross') if k in bi})
-        # 總毛利額照日報口徑：ACPP 用 unit_cost（＝0）算，與保固毛利額（std_unit_cost）不同
-        m['total_gross'] = (m['apl_gross'] + m['tpp_gross']
-                            + bi.get('acpp_gross_unit', m['acpp_gross']) + m['sa_gross'])
+        m.update({k: bi[k] for k in ('apl_host_gross', 'apl_acc_gross', 'tpp_gross', 'acpp_gross') if k in bi})
+        if weekly and 'acpp_gross_wk' in bi:
+            m['acpp_gross'] = bi['acpp_gross_wk']
         m['warranty_gross'] = m['acpp_gross'] + m['sa_gross']
+        m['total_gross'] = m['apl_host_gross'] + m['apl_acc_gross'] + m['tpp_gross'] + m['warranty_gross']
     return m
 
 
 # ─── Sheet 6: 門市週報（fill_sheet2）────────────────────────────────────────────────────────
 def fill_sheet2(ws, df_cur, df_prev, sacare_prices, dates: dict, traffic=None, emp_count=None,
                 gross_bi=None):
-    """gross_bi：{'上週'|'本週'|'本月'|'上月'|'去年': {apl_gross, tpp_gross, acpp_gross}}（server 查 ERP BI）"""
+    """gross_bi：{'上週'|'本週'|'本月'|'上月'|'去年': {apl_host_gross, apl_acc_gross, tpp_gross, acpp_gross, acpp_gross_wk}}（server 查 ERP BI）"""
     print('  Sheet 6: 門市週報', flush=True)
 
     def get(df, start, end):
@@ -738,7 +746,7 @@ def fill_sheet2(ws, df_cur, df_prev, sacare_prices, dates: dict, traffic=None, e
         '去年': get(df_prev, dates['ly_start'],      dates['ly_end']),
     }
     for col, m in data.items():
-        _apply_gross_bi(m, (gross_bi or {}).get(col))
+        _apply_gross_bi(m, (gross_bi or {}).get(col), weekly=col in ('上週', '本週'))
         # 人均產值 = 零售營業額(a) / 總員工數（編制人數，前端輸入）；來客數＝ShopperTrak 人流（查不到則留空）
         if emp_count:
             m['per_capita'] = int(m.get('retail_rev', 0) / emp_count)
@@ -1474,7 +1482,7 @@ def _yoy_periods(dates: dict) -> 'tuple[date, date, date, date]':
 # ─── Sheet 16: 月報YOY（fill_sheet10）（年對年累積比較）────────────────────────────────────────
 def fill_sheet10(ws, df_cur, df_prev, sacare_prices, dates: dict, traffic=None, emp_count=None,
                  gross_bi=None):
-    """列項同第 6 頁（STORE_KPI_ROWS）。gross_bi：{'cur'|'prv': {apl_gross, tpp_gross, acpp_gross}}"""
+    """列項同第 6 頁（STORE_KPI_ROWS）。gross_bi：{'cur'|'prv': {apl_host_gross, apl_acc_gross, tpp_gross, acpp_gross}}"""
     print('  Sheet 16: 月報YOY', flush=True)
     # 累積區間：今年 1/1～截止日、去年 1/1～去年同日（截止日預設週末，可由前端自訂）
     cur_s, cur_e, prv_s, prv_e = _yoy_periods(dates)

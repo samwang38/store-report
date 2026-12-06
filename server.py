@@ -1460,9 +1460,10 @@ _BI_DAILY_TPP_STK_EXCL = ("'99200168','99500006','99900946','99900947','99900948
 
 def epb_store_gross_bi(shop_id, ranges):
     """第 6/16 頁門市毛利，重現 ERP BI「02-日報 Apple 毛利額 含稅」「03-日報 3PP 毛利額 含稅」（BIPOS_VIEW）。
-    ranges：{label: (start, end)}，回傳 {label: {'apl_gross','tpp_gross','acpp_gross'}}（int）。
+    ranges：{label: (start, end)}，回傳 {label: {'apl_host_gross','apl_acc_gross','tpp_gross','acpp_gross','acpp_gross_wk'}}（int）。
     毛利 = round(sum(收入 qty*unit_price)) − round(sum(qty*unit_cost)*1.05)，含尾款、排除訂金/退訂(G/I/J/K)；
     日報把 ACPP(C3=3032) 算在 Apple 毛利內，新格式另列 → Apple 扣掉 3032、ACPP 單獨加總。
+    公司週報（2026-12 版）把 Apple 毛利拆成主機（含 AirPods）與配件（C3=3002 扣 AirPods）。
     一次 SOAP：各區間用 case 條件式加總。"""
     shop = quote_sql(shop_id)
     items = list(ranges.items())
@@ -1473,10 +1474,14 @@ def epb_store_gross_bi(shop_id, ranges):
   and (class_id not in ('05') or class_id is null)"""
     apl = (f"(cat3_id not in ('3047','3003','3004','3018','3019','3006') or cat3_id is null)"
            f" and stk_id not in ({_BI_DAILY_APL_STK_EXCL})")
+    airpods = ",".join(f"'{int(c)}'" for c in sorted(engine.C6_AIRPODS))
+    # Apple 配件（不含 AirPods）；用 nvl 避免 cat3 為空時 not(...) 變 NULL 而漏掉主機毛利
+    acc = f"(nvl(cat3_id, '-') = '3002' and nvl(cat6_id, '-') not in ({airpods}))"
     masks = {
-        "apl_gross": f"{apl} and (cat3_id <> '3032' or cat3_id is null)",
+        "apl_host_gross": f"{apl} and (cat3_id <> '3032' or cat3_id is null) and not ({acc})",
+        "apl_acc_gross": f"{apl} and {acc}",
         "acpp_gross": f"{apl} and cat3_id = '3032'",
-        "acpp_gross_unit": f"{apl} and cat3_id = '3032'",   # 總毛利額用（日報口徑 unit_cost）
+        "acpp_gross_wk": f"{apl} and cat3_id = '3032'",   # 週欄（上週/本週）用：公司週報成本不乘 1.05
         "tpp_gross": f"cat3_id in ('3003','3004','3018','3019','3006') and stk_id not in ({_BI_DAILY_TPP_STK_EXCL})",
     }
 
@@ -1485,17 +1490,19 @@ def epb_store_gross_bi(shop_id, ranges):
                 f" and doc_date < to_date({quote_sql((e + timedelta(days=1)).isoformat())}, 'yyyy-mm-dd')")
 
     # ACPP 在 ERP 的 unit_cost 全是 0（會讓毛利＝整筆營收），改用 std_unit_cost（同 BI「S_週報-6 AC+ 毛利額」）
-    cost_col = {"acpp_gross": "std_unit_cost"}
+    cost_col = {"acpp_gross": "std_unit_cost", "acpp_gross_wk": "std_unit_cost"}
+    cost_mult = {"acpp_gross_wk": ""}
 
     cols, keys = [], []
     for i, (label, (s, e)) in enumerate(items):
         for key, mask in masks.items():
             cond = f"{in_range(s, e)} and {mask}"
             cost = cost_col.get(key, "unit_cost")
+            mult = cost_mult.get(key, "*1.05")
             cols.append(f"round(sum(case when {cond} then "
                         f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*unit_price) else 0 end), 0)"
                         f" - round(sum(case when {cond} then "
-                        f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*{cost}) else 0 end)*1.05, 0) as g{len(cols)}")
+                        f"decode(trans_type,'G',0,'I',0,'J',0,'K',0, qty*{cost}) else 0 end){mult}, 0) as g{len(cols)}")
             keys.append((label, key))
     where_dates = " or ".join(f"({in_range(s, e)})" for _, (s, e) in items)
     sql = f"""
