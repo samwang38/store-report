@@ -9,6 +9,7 @@ EPB 即時查詢免登入，採用「選日期 → 背景產生 → 下載」的
 """
 import base64
 import copy
+from contextlib import contextmanager
 import csv
 import importlib.util
 import json
@@ -160,6 +161,7 @@ STANDARD_COLUMNS = [
     "單據代碼",
     "員工代碼",
     "員工名稱",
+    "員工英文名",
     "存貨代碼",
     "名稱",
     "數量",
@@ -396,6 +398,7 @@ def standardize_remote_records(records):
                 "單據代碼": text(rec.get("DOC_ID")),
                 "員工代碼": text(rec.get("EMP_ID1")),
                 "員工名稱": text(rec.get("EMP_NAME")),
+                "員工英文名": text(rec.get("EMP_NAME_LANG")),
                 "存貨代碼": text(rec.get("STK_ID")),
                 "名稱": text(rec.get("NAME")),
                 "數量": qty,
@@ -446,7 +449,8 @@ select
   l.doc_date,
   l.doc_id,
   l.emp_id1,
-  coalesce(e.name, l.emp_id1) as emp_name,
+  coalesce(e.name, u.name, l.emp_id1) as emp_name,
+  e.name_lang as emp_name_lang,
   l.emp_id2,
   l.stk_id,
   l.name,
@@ -467,7 +471,10 @@ select
   m.mc_name,
   l.sub_mc_remark
 from poslinev_bi l
-left join ep_user e on e.user_id = l.emp_id1
+-- 姓名查 EP_EMP（ep_user 是登入帳號，工讀生等沒有）；EP_EMP 同人多列，先合併避免銷售列重複
+left join (select emp_id, max(name) as name, max(name_lang) as name_lang from ep_emp group by emp_id) e
+  on e.emp_id = l.emp_id1
+left join ep_user u on u.user_id = l.emp_id1
 left join pos_mc_code m on m.mc_id = l.mc_id
 where l.org_id = {quote_sql(ORG_ID)}
   and l.shop_id = {quote_sql(shop_id)}
@@ -579,10 +586,59 @@ def _sheet_device_total(ws, row):
     return sum(ws.cell(row=row, column=c).value or 0 for c in MYSETUP_DEVICE_COLS)
 
 
+# ─── 員工姓名顯示（週報小幫手每店設定：英文名／中文名／別名，可複選；預設英文名）──────
+EMP_DISPLAY_FIELDS = ("cn", "en", "alias")   # 串接順序固定：中文 → 英文 → 別名
+_DISPLAY_OVERRIDE = None
+
+
+def normalize_emp_display(cfg):
+    """{fields:[cn/en/alias], aliases:{代碼: 別名}} → 清理過的設定；fields 空或無效時預設只顯示英文名。"""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    fields = [f for f in EMP_DISPLAY_FIELDS if f in (cfg.get("fields") or [])] or ["en"]
+    aliases = {text(k): text(v) for k, v in (cfg.get("aliases") or {}).items() if text(k) and text(v)}
+    return {"fields": fields, "aliases": aliases}
+
+
+@contextmanager
+def emp_display_override(cfg):
+    """週報小幫手的工作：門市的姓名顯示設定由 Worker 隨工作帶來，期間內不讀 local_config。"""
+    global _DISPLAY_OVERRIDE
+    prev = _DISPLAY_OVERRIDE
+    _DISPLAY_OVERRIDE = normalize_emp_display(cfg)
+    try:
+        yield
+    finally:
+        _DISPLAY_OVERRIDE = prev
+
+
+def _emp_display_cfg():
+    if _DISPLAY_OVERRIDE is not None:
+        return _DISPLAY_OVERRIDE
+    return normalize_emp_display(_local_config().get("employeeDisplay"))
+
+
+def emp_display_name(code, cn="", en=""):
+    """依設定串出名字（不含代碼）；勾的欄位都空時退回中文名，再沒有回空字串。"""
+    cfg = _emp_display_cfg()
+    clean = lambda v: "" if text(v).lower() in ("", "nan", "none", text(code).lower()) else text(v)
+    vals = {"cn": clean(cn), "en": clean(en), "alias": clean(cfg["aliases"].get(text(code), ""))}
+    parts = []
+    for f in cfg["fields"]:
+        if vals[f] and vals[f].lower() not in (x.lower() for x in parts):
+            parts.append(vals[f])
+    return " ".join(parts) or vals["cn"]
+
+
+def emp_label(code, cn="", en=""):
+    """「代碼 名字」；沒有名字只顯示代碼。"""
+    name = emp_display_name(code, cn, en)
+    return f"{code} {name}" if name else code
+
+
 def _code_label(code, emp_names):
     """不在報表員工列的員工代碼，補列時顯示「代碼 姓名」（查不到姓名只顯示代碼）。"""
-    name = (emp_names.get(code) or ("", ""))[0]
-    return f"{code} {name}" if name else code
+    cn, en = emp_names.get(code) or ("", "")
+    return emp_label(code, cn, en)
 
 
 def _sheet_rows(ws, employees, extra_labels):
@@ -976,10 +1032,8 @@ def _fill_bundle_sheet(ws, data, employees):
         r = by_id.get(code)
         if r:
             matched.add(code)
-        dss_name = (r or {}).get("empName") or ""
-        # EPB 來源的 empName=員工代碼，改用報表員工名
-        display = dss_name if (dss_name and dss_name != code) else name
-        rows.append((display, r or {}))
+        # 報表員工一律用報表員工名（依門市姓名顯示設定），不用 DSS 的姓名
+        rows.append((name, r or {}))
     # DSS 有、但不在報表員工清單者也補列出，避免漏資料
     for r in data["current"]:
         if r["empId"] not in matched and any((r.get(k) or {}).get(f) for k, _ in BUNDLE_GROUP_COLS for f in ("m", "s", "ms")):
@@ -1243,7 +1297,9 @@ def employees_from_sales(df, start_date, end_date, template_employees):
         name = text(row.get("員工名稱"))
         if not name or name == code:
             name = template_names.get(code, code)
-        employees[code] = f"{code} {name}" if name and name != code else code
+            # 模板名是「代碼 姓名」顯示字串，只取姓名
+            name = name[len(code):].strip() if name.startswith(code) else name
+        employees[code] = emp_label(code, name, row.get("員工英文名"))
     return [(code, employees[code]) for code in sorted(employees)]
 
 
@@ -1784,6 +1840,14 @@ def build_report_workbook(payload, log=lambda m: None):
         rebuild_employee_report_sheets(wb, active_employees, len(employees))
         fill_employee_report_sheets(wb, df_cur, sacare_prices, dates, sheet8_bi=sheet8_bi)
         employees = active_employees
+    # 週報小幫手「員工姓名顯示」設定卡的員工清單（中文名、英文名照 ERP）
+    names = df_cur.drop_duplicates("員工代碼").set_index("員工代碼") if not df_cur.empty else None
+    source_meta["employeeNames"] = [
+        {"code": code,
+         "name": "" if names is None or code not in names.index or text(names.at[code, "員工名稱"]) == code
+         else text(names.at[code, "員工名稱"]),
+         "nameLang": "" if names is None or code not in names.index else text(names.at[code, "員工英文名"])}
+        for code, _ in employees]
 
     bundle = load_bundle_stats(shop_id, wk_start, wk_end, dates["mo_start"], dates["mo_end"], fiscal_start, log=log)
     if bundle:

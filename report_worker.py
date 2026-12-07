@@ -183,7 +183,7 @@ def epb_reachable(timeout=3):
         return False
 
 
-def build_files(shop_id, week_end, yoy_end, employee_count, traffic=None, mysetup_job=None):
+def build_files(shop_id, week_end, yoy_end, employee_count, traffic=None, mysetup_job=None, emp_display=None):
     """產出週報與分析 Excel：回傳 (files, meta)。門市的人流帳號、MySetup、MyCoach 照常帶入。"""
     import mycoach_client
     import mysetup
@@ -211,6 +211,7 @@ def build_files(shop_id, week_end, yoy_end, employee_count, traffic=None, mysetu
         log("  使用門市的 MyCoach 登入")
     with shoppertrak_traffic.credentials_override(t.get("username"), t.get("password")), \
             mysetup.aliases_override(ms.get("rules") or []), \
+            (server.emp_display_override(emp_display) if emp_display is not None else nullcontext()), \
             (mycoach_client.session_override(mc_session) if mc_session is not None else nullcontext()):
         files, meta = server.build_report_excel(payload, log=lambda m: log(f"  {m}"))
     return files, meta
@@ -235,14 +236,14 @@ def upload_analysis(cfg, shop_id, week_end, files, analysis_job_id=None):
 
 
 def build_and_send(cfg, shop_id, shop_name, week_end, yoy_end, employee_count, to, manager_name="", traffic=None,
-                   mysetup_job=None, mycoach_set=False):
+                   mysetup_job=None, mycoach_set=False, emp_display=None):
     """mysetup_job：Worker 帶來的 {filename, data(base64), rules}（店長在 LINE 上傳的 Personal Setup Excel 與名稱對照）。
-    回傳 MySetup 結果 {unmatched, employees} 供回報 Worker；沒帶檔案時回傳 None。"""
+    回傳 (MySetup 結果 {unmatched, employees} 或 None, 報表員工清單 [{code, name, nameLang}]) 供回報 Worker。"""
     t0 = time.time()
     wk_end = date.fromisoformat(week_end)
     wk_start = wk_end - timedelta(days=6)
     ms = mysetup_job or {}
-    files, meta = build_files(shop_id, week_end, yoy_end, employee_count, traffic, mysetup_job)
+    files, meta = build_files(shop_id, week_end, yoy_end, employee_count, traffic, mysetup_job, emp_display)
     ms_result = meta["sourceMeta"].get("mysetup")   # 有上傳檔或每日存檔才會有
     notice = ""
     if ms_result and ms_result["unmatched"]:
@@ -274,7 +275,7 @@ def build_and_send(cfg, shop_id, shop_name, week_end, yoy_end, employee_count, t
               "數字有疑問，直接在 LINE 告訴 Sam，確認後修正重寄不扣次。\n\n週報小幫手",
               attachments=files)
     log(f"  已寄出 " + "、".join(f"{name}（{len(body):,} bytes）" for name, body in files) + f"，{time.time() - t0:.0f} 秒")
-    return ms_result
+    return ms_result, meta["sourceMeta"].get("employeeNames")
 
 
 # ─── 主流程 ───────────────────────────────────────────────
@@ -436,12 +437,15 @@ def process_jobs(cfg):
         log(f"領到工作 #{job['id']}：{job['shop_id']} {job['shop_name']} 週結束 {job['week_end']}")
         process_mysetup_mail(cfg, min_interval=600)   # 產報前先看有沒有剛到的 MySetup 每日信
         try:
-            ms_result = build_and_send(cfg, job["shop_id"], job["shop_name"], job["week_end"], job.get("yoy_end"),
+            ms_result, report_emps = build_and_send(cfg, job["shop_id"], job["shop_name"], job["week_end"], job.get("yoy_end"),
                                        job.get("employee_count"), job["to_email"], job.get("manager_name", ""),
-                                       job.get("traffic"), job.get("mysetup"), job.get("mycoach_set"))
+                                       job.get("traffic"), job.get("mysetup"), job.get("mycoach_set"),
+                                       job.get("emp_display"))
             result = {"id": job["id"], "ok": True, "version": app_version()}
             if ms_result is not None:
                 result["mysetup"] = ms_result
+            if report_emps:
+                result["employees"] = report_emps   # 「員工姓名顯示」設定卡的員工清單
             worker(cfg, "POST", "/api/mac/jobs/result", result)
         except Exception as e:
             tb = traceback.format_exc()
@@ -643,7 +647,7 @@ def process_analysis_jobs(cfg):
     log(f"領到分析補算 #{job['id']}：{job['shop_id']} {job['shop_name']} 週結束 {job['week_end']}")
     try:
         files, _ = build_files(job["shop_id"], job["week_end"], None, job.get("employee_count"),
-                               job.get("traffic"), job.get("mysetup"))
+                               job.get("traffic"), job.get("mysetup"), job.get("emp_display"))
         if not upload_analysis(cfg, job["shop_id"], job["week_end"], files, analysis_job_id=job["id"]):
             raise RuntimeError("網頁版分析上傳失敗")
     except Exception as e:
