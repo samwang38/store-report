@@ -19,6 +19,7 @@
 
 手動測試（不經 Worker，直接產一份寄出）：
   python3 report_worker.py --local 004 2026-10-10 收件人@studioa.com.tw [編制人數]
+  提前版／自訂區間：週結束改寫成 起~迄，例 2026-12-06~2026-12-11
 """
 import base64
 import json
@@ -183,15 +184,30 @@ def epb_reachable(timeout=3):
         return False
 
 
-def build_files(shop_id, week_end, yoy_end, employee_count, traffic=None, mysetup_job=None, emp_display=None):
+WEEKDAY_ZH = "一二三四五六日"
+
+
+def job_range(week_end, range_start=None, range_end=None):
+    """工作的本週起迄：有 range_start/range_end（LINE 提前出／自訂區間）就用它，否則週六往前 6 天的完整週。
+    回傳 (起, 迄, 是否完整週)。"""
+    if range_start and range_end:
+        wk_start, wk_end = date.fromisoformat(range_start), date.fromisoformat(range_end)
+    else:
+        wk_end = date.fromisoformat(week_end)
+        wk_start = wk_end - timedelta(days=6)
+    full = wk_start.weekday() == 6 and (wk_end - wk_start).days == 6
+    return wk_start, wk_end, full
+
+
+def build_files(shop_id, week_end, yoy_end, employee_count, traffic=None, mysetup_job=None, emp_display=None,
+                range_start=None, range_end=None):
     """產出週報與分析 Excel：回傳 (files, meta)。門市的人流帳號、MySetup、MyCoach 照常帶入。"""
     import mycoach_client
     import mysetup
     import server
     import shoppertrak_traffic
-    wk_end = date.fromisoformat(week_end)
-    wk_start = wk_end - timedelta(days=6)
-    payload = {"shopId": shop_id, "weekEnd": week_end, "weekStart": wk_start.isoformat(),
+    wk_start, wk_end, _ = job_range(week_end, range_start, range_end)
+    payload = {"shopId": shop_id, "weekEnd": wk_end.isoformat(), "weekStart": wk_start.isoformat(),
                "employeeCount": employee_count}
     if yoy_end:
         payload["yoyEnd"] = yoy_end
@@ -236,14 +252,14 @@ def upload_analysis(cfg, shop_id, week_end, files, analysis_job_id=None):
 
 
 def build_and_send(cfg, shop_id, shop_name, week_end, yoy_end, employee_count, to, manager_name="", traffic=None,
-                   mysetup_job=None, mycoach_set=False, emp_display=None):
+                   mysetup_job=None, mycoach_set=False, emp_display=None, range_start=None, range_end=None):
     """mysetup_job：Worker 帶來的 {filename, data(base64), rules}（店長在 LINE 上傳的 Personal Setup Excel 與名稱對照）。
     回傳 (MySetup 結果 {unmatched, employees} 或 None, 報表員工清單 [{code, name, nameLang}]) 供回報 Worker。"""
     t0 = time.time()
-    wk_end = date.fromisoformat(week_end)
-    wk_start = wk_end - timedelta(days=6)
+    wk_start, wk_end, full_week = job_range(week_end, range_start, range_end)
     ms = mysetup_job or {}
-    files, meta = build_files(shop_id, week_end, yoy_end, employee_count, traffic, mysetup_job, emp_display)
+    files, meta = build_files(shop_id, week_end, yoy_end, employee_count, traffic, mysetup_job, emp_display,
+                              range_start, range_end)
     ms_result = meta["sourceMeta"].get("mysetup")   # 有上傳檔或每日存檔才會有
     notice = ""
     if ms_result and ms_result["unmatched"]:
@@ -261,7 +277,12 @@ def build_and_send(cfg, shop_id, shop_name, week_end, yoy_end, employee_count, t
         notice += ("\n這次 ShopperTrak 人流系統回應過慢，沒有抓到來客數，第 5 頁門市人流與第 6/16 頁來客數、提袋率留空。"
                    "請稍後在 LINE「產出週報」重新產出這一週，7 天內重產不扣次。\n")
     span = f"{wk_start:%m/%d}–{wk_end:%m/%d}"
-    url = upload_analysis(cfg, shop_id, week_end, files)
+    if not full_week:   # 提前版／自訂區間：說明資料範圍，上週等比較欄照正式週報推算
+        notice = (f"\n這是提前版（自訂區間），本週資料算到 {wk_end:%m/%d}"
+                  + ("，含今天：今天還在營業，數字之後還會變" if wk_end >= date.today() else "")
+                  + "。上週、本月等比較欄照正式週報的算法（上週取完整一週）。\n") + notice
+    # 網頁版分析快照一週一份：提前版不上傳，免得蓋掉正式週報的分析，改附分析 Excel
+    url = upload_analysis(cfg, shop_id, week_end, files) if full_week else None
     if url:   # 分析改在網頁上看：信件只附週報 Excel
         files = files[:1]
         analysis = f"\n分析報表請在網頁上看（用 LINE 登入，可切換週期、下載 Excel）：\n{url}\n\n"
@@ -269,8 +290,9 @@ def build_and_send(cfg, shop_id, shop_name, week_end, yoy_end, employee_count, t
     else:
         analysis = ""
         what = "的週報" + ("，以及另附的分析（共 2 個 Excel）" if len(files) > 1 else "")
-    send_mail(cfg, to, f"【週報】{shop_name} {span}",
-              f"{manager_name or '店長'} 你好：\n\n附件是 {shop_name} {wk_start:%Y/%m/%d}（日）到 {wk_end:%Y/%m/%d}（六）{what}。\n"
+    send_mail(cfg, to, f"【週報{'' if full_week else '・提前版'}】{shop_name} {span}",
+              f"{manager_name or '店長'} 你好：\n\n附件是 {shop_name} {wk_start:%Y/%m/%d}（{WEEKDAY_ZH[wk_start.weekday()]}）"
+              f"到 {wk_end:%Y/%m/%d}（{WEEKDAY_ZH[wk_end.weekday()]}）{what}。\n"
               f"{analysis}{notice}"
               "數字有疑問，直接在 LINE 告訴 Sam，確認後修正重寄不扣次。\n\n週報小幫手",
               attachments=files)
@@ -434,13 +456,14 @@ def process_jobs(cfg):
         job = worker(cfg, "POST", "/api/mac/jobs/claim", {})["job"]
         if not job:
             return
-        log(f"領到工作 #{job['id']}：{job['shop_id']} {job['shop_name']} 週結束 {job['week_end']}")
+        log(f"領到工作 #{job['id']}：{job['shop_id']} {job['shop_name']} 週結束 {job['week_end']}"
+            + (f"（提前／自訂 {job['range_start']}~{job['range_end']}）" if job.get("range_start") else ""))
         process_mysetup_mail(cfg, min_interval=600)   # 產報前先看有沒有剛到的 MySetup 每日信
         try:
             ms_result, report_emps = build_and_send(cfg, job["shop_id"], job["shop_name"], job["week_end"], job.get("yoy_end"),
                                        job.get("employee_count"), job["to_email"], job.get("manager_name", ""),
                                        job.get("traffic"), job.get("mysetup"), job.get("mycoach_set"),
-                                       job.get("emp_display"))
+                                       job.get("emp_display"), job.get("range_start"), job.get("range_end"))
             result = {"id": job["id"], "ok": True, "version": app_version()}
             if ms_result is not None:
                 result["mysetup"] = ms_result
@@ -660,7 +683,11 @@ def main():
     if len(sys.argv) >= 5 and sys.argv[1] == "--local":
         shop_id, week_end, to = sys.argv[2], sys.argv[3], sys.argv[4]
         emp = int(sys.argv[5]) if len(sys.argv) > 5 else None
-        build_and_send(cfg, shop_id, shop_id, week_end, None, emp, to)
+        rs = re_ = None
+        if "~" in week_end:   # 提前版／自訂區間：2026-12-06~2026-12-11
+            rs, re_ = week_end.split("~", 1)
+            week_end = re_
+        build_and_send(cfg, shop_id, shop_id, week_end, None, emp, to, range_start=rs, range_end=re_)
         return
     if sys.argv[1:] == ["--mycoach"]:
         mycoach_loop(cfg)

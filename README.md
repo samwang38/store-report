@@ -18,7 +18,8 @@ PORT=8899 python3 server.py  # 自訂 port
 ## 操作
 
 1. 選門市（預設 004 士林門市）。
-2. 選週結束日期（週六，預設最近一個週六）。
+2. 選出報範圍：完整週（週結束日期選週六，預設最近一個週六）、本週提前出（本週日～昨天，可勾「含今天」）或自訂區間（起～迄，最長 31 天）。
+   提前版／自訂區間只換「本週」的起迄；上週照舊取完整上週，本月等比較區間照正式週報推算。
 3. 按「產生報表」，進度跑完後下載 Excel。
 
 ## 設計
@@ -37,8 +38,8 @@ PORT=8899 python3 server.py  # 自訂 port
 | 路由 | 說明 |
 |------|------|
 | `GET /api/stores` | 門市清單（EPB `pos_shop`，失敗時用後備清單） |
-| `GET /api/default-date` | 最近一個週六 |
-| `POST /api/generate` | `{shopId, weekEnd}` → `{jobId}` |
+| `GET /api/default-date` | 最近一個週六，另回本週日 `thisWeekStart`、`today`、`yesterday` |
+| `POST /api/generate` | `{shopId, weekStart, weekEnd}` → `{jobId}`（weekStart 省略＝weekEnd 往前 6 天） |
 | `GET /api/status?jobId=` | 任務狀態與進度訊息 |
 | `GET /api/download?jobId=` | 下載產生的 xlsx |
 | `GET /api/dss/status` | DSS 登入狀態（idle / need_captcha / need_otp / logged_in） |

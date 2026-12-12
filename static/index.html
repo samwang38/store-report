@@ -32,8 +32,30 @@
             <div class="row-control"><select id="shopId"></select></div>
           </div>
           <div class="row">
+            <label class="row-label" for="rangeMode">出報範圍</label>
+            <div class="row-control">
+              <select id="rangeMode">
+                <option value="week">完整週（週日～週六）</option>
+                <option value="early">本週提前出</option>
+                <option value="custom">自訂區間</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" id="weekEndRow">
             <label class="row-label" for="weekEnd">週結束日期<span class="row-sub">週六</span></label>
             <div class="row-control"><input type="date" id="weekEnd"></div>
+          </div>
+          <label class="force-row" id="includeTodayRow" for="includeToday" hidden>
+            <input type="checkbox" id="includeToday">
+            <span>含今天（今天還在營業，數字會再變；不勾則算到昨天）</span>
+          </label>
+          <div class="row" id="rangeStartRow" hidden>
+            <label class="row-label" for="rangeStart">區間起日</label>
+            <div class="row-control"><input type="date" id="rangeStart"></div>
+          </div>
+          <div class="row" id="rangeEndRow" hidden>
+            <label class="row-label" for="rangeEnd">區間迄日</label>
+            <div class="row-control"><input type="date" id="rangeEnd"></div>
           </div>
           <div class="row">
             <label class="row-label" for="yoyEnd">年對年截止日<span class="row-sub">16/17 頁・Speakers 年累積</span></label>

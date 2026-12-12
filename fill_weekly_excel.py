@@ -2651,14 +2651,16 @@ def fill_sheet_emp_trend(wb, df_cur, sacare_prices, dates: dict, bundle_weeks=No
         ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width = 13
     st = _detail_styles()
     starts = [dates['wk_start'] - timedelta(days=7 * i) for i in range(7, -1, -1)]
+    # 本週（最後一欄）用實際迄日：提前版／自訂區間不一定到週六
+    ends = [s + timedelta(days=6) for s in starts[:-1]] + [dates['wk_end']]
     labels = []
-    for s in starts:
+    for s, e in zip(starts, ends):
         wk = f'W{compute_fiscal_week_number(s, fiscal_start)[1]}\n' if fiscal_start else ''
-        labels.append(f'{wk}{s:%m/%d}~{s + timedelta(days=6):%m/%d}')
+        labels.append(f'{wk}{s:%m/%d}~{e:%m/%d}')
     st['groups'] = (3, 11)
     _head_cells(ws, 1, 1, ['員工', '項目'] + labels + ['8 週平均', '本週 vs 平均'], st)
     ws.row_dimensions[1].height = 36
-    frames = [period(df_cur, s, s + timedelta(days=6)) for s in starts]
+    frames = [period(df_cur, s, e) for s, e in zip(starts, ends)]
     sa_codes = set(sacare_prices.keys())
     bundle_by_week = None
     if bundle_weeks:

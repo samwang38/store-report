@@ -11,6 +11,11 @@
 
   const shopSelect    = $('shopId');
   const weekEndInput  = $('weekEnd');
+  const rangeMode     = $('rangeMode');
+  const includeToday  = $('includeToday');
+  const rangeStartInput = $('rangeStart');
+  const rangeEndInput   = $('rangeEnd');
+  let dateDefaults = {};   // /api/default-date：thisWeekStart、today、yesterday
   const weekRangeHint = $('weekRangeHint');
   const yoyEndInput   = $('yoyEnd');
   const yoyRangeHint  = $('yoyRangeHint');
@@ -65,16 +70,53 @@
     return `${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')}`;
   }
 
-  function updateHint(val) {
-    if (!val) { weekRangeHint.textContent = ''; return; }
-    const end   = new Date(val + 'T00:00:00');
-    const start = new Date(end); start.setDate(end.getDate() - 6);
-    weekRangeHint.textContent = `本週範圍：${fmtDate(start)} ～ ${fmtDate(end)}`;
+  const ymdAdd = (ymd, n) => { const d = new Date(ymd + 'T00:00:00'); d.setDate(d.getDate() + n);
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+  const ymdDays = (a, b) => Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400e3);
+  const fmtYmd = (ymd) => fmtDate(new Date(ymd + 'T00:00:00'));
+
+  // 出報範圍 → {start, end}（本週的起迄）或 {error}；完整週＝週六往前 6 天、本週提前＝本週日～昨天（或今天）
+  function currentRange() {
+    const mode = rangeMode.value, today = dateDefaults.today;
+    if (mode === 'early') {
+      const start = dateDefaults.thisWeekStart;
+      const end = includeToday.checked ? today : dateDefaults.yesterday;
+      if (!start || !end) return { error: '還沒取得今天日期，請重新整理頁面' };
+      if (end < start) return { start, end, error: '今天是週日，本週還沒有已結束的營業日：請勾「含今天」或改選完整週' };
+      return { start, end };
+    }
+    if (mode === 'custom') {
+      const start = rangeStartInput.value, end = rangeEndInput.value;
+      if (!start || !end) return { start, end, error: '請選區間起日與迄日' };
+      if (end < start) return { start, end, error: '區間迄日不可早於起日' };
+      if (today && end > today) return { start, end, error: '區間迄日不可晚於今天' };
+      if (ymdDays(start, end) > 30) return { start, end, error: '自訂區間最長 31 天' };
+      return { start, end };
+    }
+    const end = weekEndInput.value;
+    if (!end) return { error: '請選擇週結束日期' };
+    return { start: ymdAdd(end, -6), end };
+  }
+
+  function updateHint() {
+    const mode = rangeMode.value;
+    $('weekEndRow').hidden = mode !== 'week';
+    $('includeTodayRow').hidden = mode !== 'early';
+    $('rangeStartRow').hidden = $('rangeEndRow').hidden = mode !== 'custom';
+    const r = currentRange();
+    if (r.error) { weekRangeHint.textContent = r.start && r.end ? r.error : (mode === 'week' ? '' : r.error); return; }
+    let text = `本週範圍：${fmtYmd(r.start)} ～ ${fmtYmd(r.end)}`;
+    if (mode !== 'week') {
+      text += `（${ymdDays(r.start, r.end) + 1} 天）`;
+      if (dateDefaults.today && r.end >= dateDefaults.today) text += '，含今天營業中的數字';
+      text += '；上週仍取完整上週，本月算到迄日';
+    }
+    weekRangeHint.textContent = text;
   }
 
   function updateYoyHint() {
     // 年對年截止日留空時，視同採用週結束日
-    const val = yoyEndInput.value || weekEndInput.value;
+    const val = yoyEndInput.value || currentRange().end;
     if (!val) { yoyRangeHint.textContent = '留空則沿用週結束日；Speakers 年累積算到本月結束日'; return; }
     const end = new Date(val + 'T00:00:00');
     const y = end.getFullYear();
@@ -85,10 +127,10 @@
   }
 
   async function fetchPeriodDefaults() {
-    const wkEnd = weekEndInput.value;
-    if (!wkEnd) return;
+    const r = currentRange();
+    if (r.error) return;
     try {
-      const res = await fetch(`/api/periods?weekEnd=${encodeURIComponent(wkEnd)}`);
+      const res = await fetch(`/api/periods?weekEnd=${encodeURIComponent(r.end)}&wkStart=${encodeURIComponent(r.start)}`);
       if (!res.ok) return;
       const d = await res.json();
       ADV_FIELDS.forEach(k => { if (d[k]) $(k).value = d[k]; });
@@ -100,11 +142,17 @@
     if (advPeriods.open && !$('wkEnd').value) fetchPeriodDefaults();
   });
 
-  weekEndInput.addEventListener('change', () => {
-    updateHint(weekEndInput.value);
+  const onRangeChange = () => {
+    if (rangeMode.value === 'custom' && !rangeStartInput.value && !rangeEndInput.value && dateDefaults.thisWeekStart) {
+      rangeStartInput.value = dateDefaults.thisWeekStart;   // 第一次切到自訂：先帶本週日～昨天
+      rangeEndInput.value = dateDefaults.yesterday >= dateDefaults.thisWeekStart ? dateDefaults.yesterday : dateDefaults.today;
+    }
+    updateHint();
     updateYoyHint();
     if (advPeriods.open) fetchPeriodDefaults();   // 面板開啟時同步刷新預設區間
-  });
+  };
+  [weekEndInput, rangeMode, includeToday, rangeStartInput, rangeEndInput]
+    .forEach(el => el.addEventListener('change', onRangeChange));
   yoyEndInput.addEventListener('change', updateYoyHint);
 
   async function loadStores() {
@@ -130,9 +178,11 @@
   async function loadDefaultDate() {
     try {
       const res = await fetch('/api/default-date');
-      const { date } = await res.json();
-      weekEndInput.value = date;
-      updateHint(date);
+      const d = await res.json();
+      dateDefaults = d;
+      weekEndInput.value = d.date;
+      if (d.today) rangeStartInput.max = rangeEndInput.max = d.today;
+      updateHint();
       updateYoyHint();
     } catch (e) {
       console.warn('無法取得預設日期', e);
@@ -715,12 +765,13 @@
   }
 
   generateBtn.addEventListener('click', async () => {
-    const wkEnd = weekEndInput.value;
+    const range = currentRange();
+    const wkEnd = range.end;
     const yoyEnd = yoyEndInput.value;   // 留空 → 後端沿用週結束日
     const shopId = shopSelect.value;
     const empCount = empCountInput.value.trim();
     if (!shopId) { alert('請選擇門市'); return; }
-    if (!wkEnd)  { alert('請選擇週結束日期'); return; }
+    if (range.error) { alert(range.error); return; }
     if (yoyEnd && yoyEnd < wkEnd) {
       if (!confirm(`年對年截止日（${yoyEnd}）早於週結束日（${wkEnd}），確定要這樣產生嗎？`)) return;
     }
@@ -755,7 +806,7 @@
     progressLabel.textContent = '準備中…';
     show(progressCard);
 
-    const body = { shopId, weekEnd: wkEnd, yoyEnd: yoyEnd || '', employeeCount: empCount };
+    const body = { shopId, weekStart: range.start, weekEnd: wkEnd, yoyEnd: yoyEnd || '', employeeCount: empCount };
     if (mysetupFile.files[0]) {
       try {
         body.mysetupFile = await readFileAsDataURL(mysetupFile.files[0]);

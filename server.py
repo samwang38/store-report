@@ -234,6 +234,17 @@ def last_saturday(as_of=None):
     return as_of - timedelta(days=days if days else 7)
 
 
+def this_week_start(as_of=None):
+    """本週（週日起）的週日；今天是週日就是今天。"""
+    as_of = as_of or date.today()
+    return as_of - timedelta(days=(as_of.weekday() + 1) % 7)
+
+
+def is_full_week(wk_start, wk_end):
+    """週日～週六整週（正式週報）；其他都是提前版或自訂區間。"""
+    return wk_start.weekday() == 6 and (wk_end - wk_start).days == 6
+
+
 def compute_periods(wk_start, wk_end):
     year, prev_year = wk_start.year, wk_start.year - 1
     cross_month = wk_end.month != wk_start.month
@@ -1708,6 +1719,10 @@ def build_report_workbook(payload, log=lambda m: None):
     if wk_end < wk_start:
         raise ValueError("本週結束日不可早於起始日")
     log(f"門市 {shop_id}　本週 {wk_start} ~ {wk_end}")
+    if not is_full_week(wk_start, wk_end):
+        log(f"提前版／自訂區間：本週資料到 {wk_end:%m/%d}"
+            + ("（含今天，今天還在營業，數字會再變）" if wk_end >= date.today() else "")
+            + "；上週、本月等比較區間照正式週報推算")
     dates = compute_periods(wk_start, wk_end)
     apply_period_overrides(dates, overrides, log=log)
     # 年對年截止日（Sheet 16/17）：前端可自訂，留空則沿用本週結束日
@@ -2032,7 +2047,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json(200, {"version": APP_VERSION})
                 return
             if p.path == "/api/default-date":
-                self.send_json(200, {"date": last_saturday().isoformat()})
+                today = date.today()
+                self.send_json(200, {"date": last_saturday().isoformat(),
+                                     "thisWeekStart": this_week_start(today).isoformat(),
+                                     "today": today.isoformat(),
+                                     "yesterday": (today - timedelta(days=1)).isoformat()})
                 return
             if p.path == "/api/stores":
                 self.send_json(200, list_stores())
