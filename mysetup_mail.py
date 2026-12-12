@@ -8,7 +8,9 @@ MySetup 每日信件匯入：Sam 的公司信箱每天收到前一天「全公�
 
 設定（local_config.json，帳密只放在這台 Mac）：
   "mysetupMail": {"username": "...@studioa.com.tw", "password": "...",
-                  "host": "studioa.com.tw", "port": 143, "folder": "INBOX", "subject": ""}
+                  "host": "studioa.com.tw", "port": 143, "folders": ["INBOX", "Mysetup"], "subject": ""}
+  folders 省略＝收件匣＋Mysetup（Sam 的郵件規則把 MySetup 信搬到 Mysetup 信件匣；規則沒跑時信留在收件匣，兩個都看，
+  同一封信以 Message-ID 去重）。舊設定的 "folder" 也會一起看。
   subject 留空時檢查每封新信的附檔名；有填就只看主旨含這段文字的信。
   沒有 mysetupMail 時沿用 "smtp" 的帳密（寄件帳號就是 Sam 的公司信箱，同一台郵件主機收信）。
 
@@ -38,6 +40,7 @@ KEEP_DAYS = 400              # 存檔保留天數（月報、年對年都夠用�
 COVERAGE_DAYS = 70           # 回報 Worker 各店有資料的日期區間，只看近 70 天（產出頁判斷這份週報缺哪幾天）
 FIRST_BACKFILL_DAYS = 90     # 第一次抓信補抓的天數
 FILE_RE = re.compile(r"personal\s*setup", re.I)
+DEFAULT_FOLDERS = ("INBOX", "Mysetup")   # 2026-12-12 起 Sam 用郵件規則把 MySetup 信搬到 Mysetup 信件匣
 COMPANY_MIN_STORES = 5       # 檔裡出現幾家以上門市才算「全公司」每日檔；少於這個數是單店自己匯出的檔，只算那幾家有資料
 RANGE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})")
 
@@ -294,10 +297,20 @@ def _connect(mc):
         m = imaplib.IMAP4(host, port, timeout=60)
         m.starttls(ssl_context=ctx)
     m.login(mc["username"], mc["password"])
-    typ, data = m.select(mc.get("folder") or "INBOX", readonly=True)
-    if typ != "OK":
-        raise RuntimeError(f"IMAP 開啟信件匣失敗：{data}")
     return m
+
+
+def mail_folders(mc):
+    """要看的信件匣：folders（預設收件匣＋Mysetup），加上舊設定的 folder。"""
+    out = list(mc.get("folders") or DEFAULT_FOLDERS)
+    if mc.get("folder") and mc["folder"] not in out:
+        out.append(mc["folder"])
+    return out
+
+
+def _select(m, folder):
+    """唯讀開啟信件匣；名稱加引號（可能有空白）。"""
+    return m.select('"' + folder.replace('"', '') + '"', readonly=True)
 
 
 def _flatten(data):
@@ -331,63 +344,16 @@ def fetch_mail(mc, days=None, log=print, path=None):
     summary = {"mails": 0, "files": 0, "new": 0, "dates": []}
     dates = set()
     try:
-        validity = (m.response("UIDVALIDITY")[1] or [b""])[0]
-        validity = (validity or b"").decode() if isinstance(validity, bytes) else str(validity or "")
-        last_uid = int(meta.get("last_uid") or 0) if meta.get("uidvalidity") == validity else 0
-        if days is None and last_uid:
-            typ, data = m.uid("SEARCH", None, f"UID {last_uid + 1}:*")
-        else:
-            since = date.today() - timedelta(days=days or FIRST_BACKFILL_DAYS)
-            typ, data = m.uid("SEARCH", None, "SINCE", since.strftime("%d-%b-%Y"))
-        if typ != "OK":
-            raise RuntimeError(f"IMAP 搜尋失敗：{data}")
-        uids = sorted(int(u) for u in (data[0] or b"").split() if int(u) > last_uid or days is not None)
-        want_subject = str(mc.get("subject") or "").strip().lower()
-        for uid in uids:
-            typ, head = m.uid("FETCH", str(uid), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT)] BODYSTRUCTURE)")
+        for folder in mail_folders(mc):
+            typ, data = _select(m, folder)
             if typ != "OK":
+                if folder == "INBOX":
+                    raise RuntimeError(f"IMAP 開啟信件匣失敗：{data}")
+                log(f"  ⚠ 找不到信件匣「{folder}」，略過")
                 continue
-            raw = _flatten(head).lower()
-            if b"xlsx" not in raw and b"spreadsheetml" not in raw:
-                continue
-            subject = _header(head, "Subject")
-            if want_subject and want_subject not in subject.lower():
-                continue
-            msg_id = _header(head, "Message-ID") or f"uid-{validity}-{uid}"
-            typ, body = m.uid("FETCH", str(uid), "(BODY.PEEK[])")
-            if typ != "OK":
-                continue
-            msg = email.message_from_bytes(_first_literal(body), policy=policy.default)
-            hit = False
-            for part in msg.walk():   # 不能用 iter_attachments：Mac 郵件會把附件包在 alternative 裡面一層
-                fn = Path(part.get_filename() or "").name
-                if not (fn.lower().endswith(".xlsx") and FILE_RE.search(fn)):
-                    continue
-                hit = True
-                key = f"mail:{msg_id}:{fn}"
-                if key in done:
-                    continue
-                try:
-                    r = import_file(part.get_payload(decode=True), fn, key=key, path=path)
-                except Exception as e:  # 單一附檔壞掉不擋其他信
-                    log(f"  ⚠ MySetup 附檔 {fn} 無法讀取：{e}")
-                    continue
-                summary["files"] += 1
-                summary["new"] += r["new"]
-                d = r["from"]
-                while d and r["to"] and d <= r["to"]:
-                    dates.add(d.isoformat())
-                    d += timedelta(days=1)
-                log(f"  匯入 {fn}（{subject[:40]}）：{r['rows']} 筆，新增 {r['new']} 筆")
-            summary["mails"] += hit
-        if uids:
-            con = _db(path)
-            try:
-                con.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
-                                [("uidvalidity", validity), ("last_uid", str(max(uids[-1], last_uid)))])
-                con.commit()
-            finally:
-                con.close()
+            # 每個信件匣各自記 UIDVALIDITY 與看過的最大 UID（收件匣沿用舊的鍵名）
+            suffix = "" if folder == "INBOX" else ":" + folder
+            _fetch_folder(m, mc, meta, done, suffix, days, log, path, summary, dates)
     finally:
         try:
             m.logout()
@@ -395,6 +361,68 @@ def fetch_mail(mc, days=None, log=print, path=None):
             pass
     summary["dates"] = sorted(dates)
     return summary
+
+
+def _fetch_folder(m, mc, meta, done, suffix, days, log, path, summary, dates):
+    """抓目前開啟的信件匣裡的新信（fetch_mail 逐個信件匣呼叫）。"""
+    validity = (m.response("UIDVALIDITY")[1] or [b""])[0]
+    validity = (validity or b"").decode() if isinstance(validity, bytes) else str(validity or "")
+    last_uid = int(meta.get("last_uid" + suffix) or 0) if meta.get("uidvalidity" + suffix) == validity else 0
+    if days is None and last_uid:
+        typ, data = m.uid("SEARCH", None, f"UID {last_uid + 1}:*")
+    else:
+        since = date.today() - timedelta(days=days or FIRST_BACKFILL_DAYS)
+        typ, data = m.uid("SEARCH", None, "SINCE", since.strftime("%d-%b-%Y"))
+    if typ != "OK":
+        raise RuntimeError(f"IMAP 搜尋失敗：{data}")
+    uids = sorted(int(u) for u in (data[0] or b"").split() if int(u) > last_uid or days is not None)
+    want_subject = str(mc.get("subject") or "").strip().lower()
+    for uid in uids:
+        typ, head = m.uid("FETCH", str(uid), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT)] BODYSTRUCTURE)")
+        if typ != "OK":
+            continue
+        raw = _flatten(head).lower()
+        if b"xlsx" not in raw and b"spreadsheetml" not in raw:
+            continue
+        subject = _header(head, "Subject")
+        if want_subject and want_subject not in subject.lower():
+            continue
+        msg_id = _header(head, "Message-ID") or f"uid-{validity}-{uid}"
+        typ, body = m.uid("FETCH", str(uid), "(BODY.PEEK[])")
+        if typ != "OK":
+            continue
+        msg = email.message_from_bytes(_first_literal(body), policy=policy.default)
+        hit = False
+        for part in msg.walk():   # 不能用 iter_attachments：Mac 郵件會把附件包在 alternative 裡面一層
+            fn = Path(part.get_filename() or "").name
+            if not (fn.lower().endswith(".xlsx") and FILE_RE.search(fn)):
+                continue
+            hit = True
+            key = f"mail:{msg_id}:{fn}"
+            if key in done:
+                continue
+            try:
+                r = import_file(part.get_payload(decode=True), fn, key=key, path=path)
+            except Exception as e:  # 單一附檔壞掉不擋其他信
+                log(f"  ⚠ MySetup 附檔 {fn} 無法讀取：{e}")
+                continue
+            done.add(key)   # 同一封信在另一個信件匣（郵件規則搬過去的）不再匯入
+            summary["files"] += 1
+            summary["new"] += r["new"]
+            d = r["from"]
+            while d and r["to"] and d <= r["to"]:
+                dates.add(d.isoformat())
+                d += timedelta(days=1)
+            log(f"  匯入 {fn}（{subject[:40]}）：{r['rows']} 筆，新增 {r['new']} 筆")
+        summary["mails"] += hit
+    if uids:
+        con = _db(path)
+        try:
+            con.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                            [("uidvalidity" + suffix, validity), ("last_uid" + suffix, str(max(uids[-1], last_uid)))])
+            con.commit()
+        finally:
+            con.close()
 
 
 def _first_literal(data):

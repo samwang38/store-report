@@ -157,20 +157,75 @@ class ArchiveTest(unittest.TestCase):
         finally:
             mm._connect = orig
 
+    def test_fetch_mail_reads_mysetup_folder(self):
+        """郵件規則把信搬到 Mysetup 信件匣：兩個信件匣都看，搬過去的同一封不重複匯入，各自記 UID。"""
+        def mail(mid, name):
+            msg = EmailMessage()
+            msg["Subject"], msg["Message-ID"] = "Fwd: Personal Setup", mid
+            msg.set_content("附件")
+            msg.add_attachment(make_xlsx(DAILY), maintype="application",
+                               subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename=name)
+            return msg.as_bytes()
+        first = mail("<d1@test>", DAILY_NAME)
+        boxes = {"INBOX": {50: first}, "Mysetup": {}}
+        fake = FakeImap(None, boxes)
+        orig = mm._connect
+        mm._connect = lambda mc: fake
+        try:
+            self.assertEqual(mm.mail_folders({}), ["INBOX", "Mysetup"])
+            self.assertEqual(mm.mail_folders({"folder": "INBOX"}), ["INBOX", "Mysetup"])
+            self.assertEqual(mm.mail_folders({"folders": ["INBOX"], "folder": "Other"}), ["INBOX", "Other"])
+            r = mm.fetch_mail({}, log=lambda m: None, path=self.db)
+            self.assertEqual((r["files"], fake.selected), (1, ["INBOX", "Mysetup"]))
+            # 規則把同一封搬到 Mysetup（新 UID），隔天的信直接進 Mysetup
+            boxes["INBOX"].clear()
+            nxt = "Personal Setup_" + (DAY + timedelta(days=1)).isoformat() + "_" + (DAY + timedelta(days=1)).isoformat() + ".xlsx"
+            boxes["Mysetup"].update({1: first, 2: mail("<d2@test>", nxt)})
+            r = mm.fetch_mail({}, log=lambda m: None, path=self.db)
+            self.assertEqual(r["files"], 1)                                  # 只有隔天那封是新的
+            self.assertEqual(r["dates"], [(DAY + timedelta(days=1)).isoformat()])
+            import sqlite3
+            con = sqlite3.connect(self.db)
+            meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
+            con.close()
+            self.assertEqual((meta["last_uid"], meta["uidvalidity"], meta["last_uid:Mysetup"], meta["uidvalidity:Mysetup"]), ("50", "777", "2", "888"))
+            fake.searches.clear()
+            r = mm.fetch_mail({}, log=lambda m: None, path=self.db)   # 之後各自只看新信
+            self.assertEqual((r["files"], fake.searches), (0, [("UID", "51:*"), ("UID", "3:*")]))
+            # 沒有 Mysetup 信件匣：略過；收件匣打不開：報錯
+            del boxes["Mysetup"]
+            logs = []
+            mm.fetch_mail({}, log=logs.append, path=self.db)
+            self.assertTrue(any("Mysetup" in x for x in logs))
+            del boxes["INBOX"]
+            with self.assertRaises(RuntimeError):
+                mm.fetch_mail({}, log=lambda m: None, path=self.db)
+        finally:
+            mm._connect = orig
+
 
 class FakeImap:
-    def __init__(self, msgs):
-        self.msgs, self.searches = msgs, []
+    def __init__(self, msgs, boxes=None):
+        self.boxes = boxes if boxes is not None else {"INBOX": msgs}   # 信件匣名稱 → {uid: 原始信}
+        self.msgs, self.searches, self.selected = msgs, [], []
+
+    def select(self, name, readonly=False):
+        name = name.strip('"')
+        if name not in self.boxes:
+            return "NO", [b"Mailbox doesn't exist"]
+        self.msgs = self.boxes[name]
+        self.selected.append(name)
+        return "OK", [str(len(self.msgs)).encode()]
 
     def response(self, code):
-        return code, [b"777"]
+        return code, [b"777" if self.msgs is self.boxes.get("INBOX") else b"888"]
 
     def uid(self, cmd, *args):
         if cmd == "SEARCH":
             if args[1].startswith("UID "):   # 「UID n:*」沒有新信時，伺服器仍會回最後一封
                 lo = int(args[1].split()[1].split(":")[0])
                 self.searches.append(("UID", f"{lo}:*"))
-                hits = [u for u in self.msgs if u >= lo] or [max(self.msgs)]
+                hits = [u for u in self.msgs if u >= lo] or ([max(self.msgs)] if self.msgs else [])
             else:
                 self.searches.append(("SINCE",))
                 hits = list(self.msgs)
